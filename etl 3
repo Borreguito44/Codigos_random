@@ -1,0 +1,1221 @@
+"""Perfil Base | Guía de lectura
+
+Comienza por ejecutar_perfil(), al final. Cada bloque sigue una macro de Access.
+Configura FECHA_CIERRE, ORIGEN y las macros que quieres correr aquí arriba.
+Los catálogos se leen desde main de perfiles.duckdb. Los resultados se guardan
+en perfil_AAAAMMDD. Las pruebas automáticas usan una base en memoria aparte.
+
+Ejemplos
+    DESDE = 1, HASTA = 1   Cargar y revisar Control.
+    DESDE = 2, HASTA = 2   Corregir la colocación del cierre ya cargado.
+    DESDE = 3, HASTA = 3   Repetir la última macro desde Perfil_Corregido.
+    DESDE = 1, HASTA = 3   Proceso completo.
+
+Antes de finalizar, revisar Correcciones_Distribucion para el cierre.
+BASE conserva la última carga aprobada. Consultar Estado_Cierre antes de usarla.
+"""
+
+from contextlib import contextmanager
+from datetime import datetime
+from pathlib import Path
+import time
+
+import duckdb
+import pandas as pd
+
+DUCKDB_FILE = str(Path(__file__).resolve().parent / "perfiles.duckdb")
+FECHA_CIERRE = "2026-11-30"  # Ejemplo, sustituir por la fecha del cierre.
+ORIGEN = "oracle"  # "local" si ya están el censo y producción en main.
+DESDE = 1
+HASTA = 1
+
+
+# ======================================================================
+# FUNCIONES AUXILIARES
+# ======================================================================
+
+
+@contextmanager
+def transaccion(conn_duck):
+    """Si falla alguna sentencia, conserva el estado anterior de DuckDB."""
+    conn_duck.execute("BEGIN TRANSACTION")
+    try:
+        yield
+        conn_duck.execute("COMMIT")
+    except BaseException:
+        conn_duck.execute("ROLLBACK")
+        raise
+
+
+def revisar_fuentes(conn_duck, origen, desde, hasta):
+    """Comprobar solo las tablas que se usarán en esta ejecución."""
+    nombres = []
+    if desde == 1 and origen == "local":
+        nombres += ["PASO_T_CENSO_G_RESERVA", "CLONINSUDB_LT_PRODUCCION"]
+    if desde <= 2 <= hasta:
+        nombres += ["00_Nuevas_Contr", "COV_SISMO"]
+    if hasta == 3:
+        nombres += [
+            "COV_SISMO", "Correcciones_Distribucion", "Convenios_Masivos",
+            "Polizas Retenidas por Consorcio", "Clases", "Datos_Sin_Itemizar",
+            "Tabla_Comunas", "Correccion_Direcciones", "Arreglo_Comuna",
+            "Tabla_Vigencia_Contratos", "200_Clasificacion_Polizas",
+            "Comuna_Region", "Zonas", "Clasificacion", "Ocupacion",
+        ]
+    faltan = []
+    for nombre in sorted(set(nombres)):
+        try:
+            conn_duck.execute(f'SELECT * FROM main."{nombre}" LIMIT 0')
+        except duckdb.Error as error:
+            faltan.append(f"{nombre} ({error})")
+    if faltan:
+        raise ValueError("Revisar fuentes en main. " + " | ".join(faltan))
+
+
+def revisar_columnas(conn_duck):
+    """Una corrección sustituye la fila completa. BY NAME admite campos omitidos."""
+    destino = conn_duck.execute("DESCRIBE Perfil_Mes").fetchall()
+    fuente = conn_duck.execute("DESCRIBE main.Correcciones_Distribucion").fetchall()
+    esperadas = {c[0].upper() for c in destino}
+    recibidas = {c[0].upper() for c in fuente}
+    if esperadas != recibidas:
+        raise ValueError(f"Correcciones_Distribucion. Faltan {sorted(esperadas-recibidas)}. "
+                         f"Sobran {sorted(recibidas-esperadas)}.")
+
+
+def conectar_oracle():
+    """Usa el archivo credenciales.py de tu equipo."""
+    import cx_Oracle
+    from credenciales import USER, PASSWORD, DSN, ORACLE_CLIENT_PATH
+
+    if ORACLE_CLIENT_PATH and hasattr(cx_Oracle, "init_oracle_client"):
+        cx_Oracle.init_oracle_client(lib_dir=str(ORACLE_CLIENT_PATH))
+    return cx_Oracle.connect(USER, PASSWORD, DSN)
+
+
+def leer_oracle(conn_duck, conn_oracle, nombre, sql, params=None, lote=25000):
+    """La tabla destino debe existir y estar tipada. El SELECT respeta su orden."""
+    cur = conn_oracle.cursor()
+    try:
+        cur.arraysize = min(lote, 2000)
+        cur.execute(sql, params or {})
+        cols = [x[0].upper() for x in cur.description]
+        destino = conn_duck.execute('SELECT * FROM "{}" LIMIT 0'.format(nombre)).description
+        if cols != [x[0].upper() for x in destino]:
+            raise ValueError("Proyección Oracle distinta de " + nombre)
+        conn_duck.execute('DELETE FROM "{}"'.format(nombre))
+        while True:
+            filas = cur.fetchmany(lote)
+            if not filas:
+                break
+            df = pd.DataFrame.from_records(filas, columns=cols, coerce_float=False)
+            conn_duck.register("lote_oracle", df)
+            try:
+                conn_duck.execute('INSERT INTO "{}" SELECT * FROM lote_oracle'.format(nombre))
+            finally:
+                conn_duck.unregister("lote_oracle")
+    finally:
+        cur.close()
+
+
+def crear_tabla(conn_duck, nombre, sql):
+    """Equivale a SELECT INTO de Access. Siempre reconstruye la tabla del cierre."""
+    conn_duck.execute(f'CREATE OR REPLACE TABLE "{nombre}" AS {sql}')
+    filas = conn_duck.execute(f'SELECT COUNT(*) FROM "{nombre}"').fetchone()[0]
+    print(f"    {nombre} · {filas:,} filas")
+    return filas
+
+
+def detener_si_hay(conn_duck, nombre, sql):
+    """Deja los casos problemáticos disponibles para revisión en DuckDB."""
+    if crear_tabla(conn_duck, nombre, sql):
+        raise ValueError(f"Revisar {nombre} antes de continuar.")
+
+
+def verificar_clave(conn_duck, tabla, claves):
+    """Una fila de Perfil_Mes debe tener como máximo una coincidencia."""
+    campos = ", ".join(claves.split())
+    completos = " AND ".join(c + " IS NOT NULL" for c in claves.split())
+    sql = f"""
+        SELECT {campos}, COUNT(*) AS filas
+        FROM {tabla}
+        WHERE {completos}
+        GROUP BY {campos}
+        HAVING COUNT(*) > 1
+    """
+    if conn_duck.execute(sql).fetchone():
+        crear_tabla(conn_duck, "Claves_Duplicadas", sql)
+        raise ValueError(f"Hay duplicados en {tabla}. Revisar Claves_Duplicadas.")
+
+
+def abrir_cierre(conn_duck, fecha):
+    """Separa cada mes de los catálogos fijos y de otros cierres."""
+    esquema = datetime.strptime(fecha, "%Y-%m-%d").strftime("perfil_%Y%m%d")
+    conn_duck.execute(f"CREATE SCHEMA IF NOT EXISTS {esquema}")
+    conn_duck.execute(f"SET schema='{esquema}'")
+    print("Esquema de trabajo", esquema)
+    conn_duck.execute("CREATE TABLE IF NOT EXISTS Estado_Cierre (ultima_macro INTEGER)")
+    if not conn_duck.execute("SELECT * FROM Estado_Cierre").fetchone():
+        conn_duck.execute("INSERT INTO Estado_Cierre VALUES (0)")
+    # Redondeo a par para imitar Round de Access en los empates.
+    conn_duck.execute("""CREATE OR REPLACE TEMP MACRO redondear(x,n) AS
+        CASE WHEN abs(x)*power(10,n)-floor(abs(x)*power(10,n))=0.5
+        THEN sign(x)*2*floor(abs(x)*power(10,n)/2+0.5)/power(10,n)
+        ELSE round(x,n) END""")
+
+
+# ======================================================================
+# MACRO 1 · CREA PERFIL
+# ======================================================================
+
+
+def cargar_censo(conn_duck, fecha, origen):
+    """00C y 01_Anexa_Perfil_Mes. Control 0 incluye el cierre completo.
+    Solo viajan a Perfil_Mes las filas de ramo 10 con producto distinto de 130.
+    """
+    print("Lectura del censo y control previo")
+    conn_duck.execute("""
+        CREATE OR REPLACE TABLE Control (
+            PROCESO INTEGER, FECHA_CIERRE TIMESTAMP, Registros BIGINT,
+            Prima DOUBLE, "Prima Ret" DOUBLE, Capital DOUBLE, "Capital QS" DOUBLE,
+            "Capital Ex" DOUBLE, "Capital Ret" DOUBLE, "Capital Fac" DOUBLE
+        )
+    """)
+    conn_duck.execute("""
+        CREATE OR REPLACE TABLE Censo_Filtrado (
+            FECHA_CIERRE TIMESTAMP,
+            NBRANCH BIGINT,
+            NPRODUCT BIGINT,
+            NPOLICY BIGINT,
+            ITEM BIGINT,
+            NCOVER BIGINT,
+            DSTARTDATE TIMESTAMP,
+            NBRANCH_LED BIGINT,
+            DEXPIRDAT TIMESTAMP,
+            CLASE_RIESGO VARCHAR,
+            ZONA VARCHAR,
+            NPROVINCE BIGINT,
+            NMUNICIPALITY BIGINT,
+            SMUNICIPALITY VARCHAR,
+            NDETAILART BIGINT,
+            MASIVO VARCHAR,
+            DESC_TIPO_VIVIENDA VARCHAR,
+            DESC_TIPO_CONSTRUCCION VARCHAR,
+            NRESERV DOUBLE,
+            NPREMTOTAL DOUBLE,
+            NPREM_RET DOUBLE,
+            NCAPITAL DOUBLE,
+            SDESCADD VARCHAR,
+            CAPITAL_CUOTA_PARTE DOUBLE,
+            CAPITAL_EXCEDENTES DOUBLE,
+            CAPITAL_RETENIDO DOUBLE,
+            CAPITAL_FACULTATIVO DOUBLE,
+            CONTRATO_REA BIGINT
+        )
+    """)
+    sql_control = """
+        SELECT 0 AS PROCESO, FECHA_CIERRE, COUNT(NPOLICY) AS Registros,
+               SUM(NPREMTOTAL) AS Prima, SUM(NPREM_RET) AS "Prima Ret",
+               SUM(NCAPITAL) AS Capital, SUM(CAPITAL_CUOTA_PARTE) AS "Capital QS",
+               SUM(CAPITAL_EXCEDENTES) AS "Capital Ex",
+               SUM(CAPITAL_RETENIDO) AS "Capital Ret",
+               SUM(CAPITAL_FACULTATIVO) AS "Capital Fac"
+        FROM CLONINSUDB.T_CENSO_G_RESERVA
+        WHERE FECHA_CIERRE = :fecha
+        GROUP BY FECHA_CIERRE
+    """
+    sql_perfil = """
+        SELECT FECHA_CIERRE, NBRANCH, NPRODUCT, NPOLICY, ITEM, NCOVER,
+               DSTARTDATE, NBRANCH_LED, DEXPIRDAT, CLASE_RIESGO, ZONA,
+               NPROVINCE, NMUNICIPALITY, SMUNICIPALITY, NDETAILART,
+               MASIVO, DESC_TIPO_VIVIENDA, DESC_TIPO_CONSTRUCCION,
+               NRESERV, NPREMTOTAL, NPREM_RET, NCAPITAL, SDESCADD,
+               CAPITAL_CUOTA_PARTE, CAPITAL_EXCEDENTES,
+               CAPITAL_RETENIDO, CAPITAL_FACULTATIVO, CONTRATO_REA
+        FROM CLONINSUDB.T_CENSO_G_RESERVA
+        WHERE FECHA_CIERRE = :fecha
+          AND NBRANCH = 10
+          AND NPRODUCT <> 130
+    """
+    # Confirmar el nombre físico de producción. Access la muestra como CLONINSUDB_LT_PRODUCCION.
+    sql_produccion = """
+        SELECT DISTINCT NPOLICY, SCLIENAME_ASEG
+        FROM CLONINSUDB.LT_PRODUCCION
+        WHERE NCOMPANY = 2 AND NBRANCH = 10
+          AND DSTARTDATE_REP >= DATE '2011-12-31'
+    """
+    conn_duck.execute("""
+        CREATE OR REPLACE TABLE Nuevas_Contr_Crear (NPOLICY BIGINT, SCLIENAME_ASEG VARCHAR)
+    """)
+    cierre = datetime.strptime(fecha, "%Y-%m-%d")
+    if origen == "oracle":
+        conn_oracle = conectar_oracle()
+        try:
+            leer_oracle(conn_duck, conn_oracle, "Control", sql_control, {"fecha": cierre})
+            leer_oracle(conn_duck, conn_oracle, "Censo_Filtrado", sql_perfil, {"fecha": cierre})
+            leer_oracle(conn_duck, conn_oracle, "Nuevas_Contr_Crear", sql_produccion)
+        finally:
+            conn_oracle.close()
+    elif origen == "local":
+        # Mismas consultas con los nombres de las copias locales.
+        for nombre, sql in [("Control", sql_control), ("Censo_Filtrado", sql_perfil)]:
+            sql = sql.replace("CLONINSUDB.T_CENSO_G_RESERVA", "main.PASO_T_CENSO_G_RESERVA")
+            conn_duck.execute(f"INSERT INTO {nombre} " + sql.replace(":fecha", "?"), [cierre])
+        sql = sql_produccion.replace("CLONINSUDB.LT_PRODUCCION", "main.CLONINSUDB_LT_PRODUCCION")
+        conn_duck.execute("INSERT INTO Nuevas_Contr_Crear " + sql)
+    else:
+        raise ValueError("Elegir oracle o local")
+
+
+def anexar_perfil_mes(conn_duck):
+    """01_Anexa_Perfil_Mes. Renombra dirección y ramo e inicializa los indicadores."""
+    sql = """
+        SELECT FECHA_CIERRE, NBRANCH, NPRODUCT, NPOLICY, ITEM, NCOVER,
+               DSTARTDATE, NBRANCH_LED, DEXPIRDAT, CLASE_RIESGO, ZONA,
+               NPROVINCE, NMUNICIPALITY, SMUNICIPALITY, NDETAILART, MASIVO,
+               DESC_TIPO_VIVIENDA, DESC_TIPO_CONSTRUCCION,
+               0 AS ITEMIZADO, 0 AS SISMO, NULL::BIGINT AS AÑO_CONTRATO,
+               NRESERV, NPREMTOTAL, NPREM_RET, NCAPITAL, SDESCADD AS DIRECCION,
+               CAPITAL_RETENIDO, CAPITAL_CUOTA_PARTE, CAPITAL_EXCEDENTES,
+               CAPITAL_FACULTATIVO, CONTRATO_REA AS RAMO_REA,
+               NULL::VARCHAR AS ASIGNACION_INFORME
+        FROM Censo_Filtrado
+    """
+    if not crear_tabla(conn_duck, "Perfil_Mes", sql):
+        raise ValueError("El cierre no tiene filas elegibles.")
+
+
+def control_completitud(conn_duck):
+    """01_Control_Completitud. El proceso 1 solo cuenta las filas cargadas."""
+    conn_duck.execute("""
+        INSERT INTO Control
+        SELECT 1, FECHA_CIERRE, COUNT(NPOLICY),
+               SUM(NPREMTOTAL), SUM(NPREM_RET), SUM(NCAPITAL),
+               SUM(CAPITAL_CUOTA_PARTE), SUM(CAPITAL_EXCEDENTES),
+               SUM(CAPITAL_RETENIDO), SUM(CAPITAL_FACULTATIVO)
+        FROM Perfil_Mes
+        GROUP BY FECHA_CIERRE
+    """)
+    print(conn_duck.execute("SELECT * FROM Control ORDER BY PROCESO").df().to_string(index=False))
+
+
+# ======================================================================
+# MACRO 2 · CORRIGE COLOCACIÓN
+# ======================================================================
+
+
+def revisar_retencion(conn_duck, destino):
+    """01B. Compara el porcentaje por producto y póliza antes y después del ajuste."""
+    crear_tabla(
+        conn_duck,
+        destino,
+        """
+        SELECT *
+        FROM (
+            SELECT NPRODUCT,
+                NPOLICY,
+                REDONDEAR(
+                    SUM(CASE WHEN NCOVER <> 56 THEN NPREM_RET ELSE 0 END) / NULLIF(SUM(CASE WHEN NCOVER <> 56 THEN NPREMTOTAL ELSE 0 END), 0),
+                    1
+                ) AS PORC_RETENIDO
+            FROM Perfil_Mes
+            WHERE NPRODUCT IN (19, 24, 100)
+            GROUP BY NPRODUCT,
+                NPOLICY
+        ) AS q
+        WHERE PORC_RETENIDO <> 0.5 OR PORC_RETENIDO IS NULL
+    """,
+    )
+
+
+def corregir_retencion(conn_duck):
+    """01C y 01D. Ajustar Full House por fila y listar diferencias de sismo."""
+    print("01C y 01D. Ajustar Full House por fila y listar diferencias de sismo.")
+    revisar_retencion(conn_duck, "Errores_FH")
+    sql = """
+        SELECT *
+        FROM Perfil_Mes
+        WHERE NPRODUCT IN (19, 24, 100)
+            AND NCOVER <> 56
+            AND REDONDEAR(CASE WHEN NPREMTOTAL = 0 THEN 0 ELSE NPREM_RET / NULLIF(NPREMTOTAL, 0) END, 1) <> 0.5
+    """
+    crear_tabla(conn_duck, "Cambios_FH", sql)
+
+    conn_duck.execute("""
+        UPDATE Perfil_Mes
+        SET NPREM_RET = COALESCE(NPREMTOTAL, 0) / 2,
+            CAPITAL_RETENIDO = COALESCE(NCAPITAL, 0) / 2,
+            CAPITAL_CUOTA_PARTE = COALESCE(NCAPITAL, 0) / 2
+        WHERE NPRODUCT IN (19, 24, 100)
+            AND NCOVER <> 56
+            AND REDONDEAR(CASE WHEN NPREMTOTAL = 0 THEN 0 ELSE NPREM_RET / NULLIF(NPREMTOTAL, 0) END, 1) <> 0.5
+    """)
+
+    revisar_retencion(conn_duck, "Errores_FH_Post")
+    verificar_clave(conn_duck, "main.COV_SISMO", "NCOVER")
+    sql = """
+        SELECT DISTINCT
+            a.SCLIENAME_ASEG,
+            p.NPRODUCT,
+            p.NPOLICY,
+            p.ITEM,
+            REDONDEAR(p.CAPITAL_RETENIDO - p.CAPITAL_CUOTA_PARTE, 4) AS Diferencia
+        FROM Perfil_Mes AS p
+        JOIN main.COV_SISMO AS c
+            ON c.NCOVER = p.NCOVER
+        LEFT JOIN main."00_Nuevas_Contr" AS a
+            ON p.NPOLICY = a.NPOLICY
+        WHERE REDONDEAR(p.CAPITAL_RETENIDO - p.CAPITAL_CUOTA_PARTE, 4) <> 0
+    """
+    crear_tabla(conn_duck, "Errores_Sismo", sql)
+
+    # Access consulta el histórico antes del anexo. Guardamos la unión por
+    # cierre y conservamos el diagnóstico original para comparar con Access.
+    crear_tabla(conn_duck, "Nuevas_Contr_Consolidado", """
+        SELECT NPOLICY, SCLIENAME_ASEG FROM main."00_Nuevas_Contr"
+        UNION
+        SELECT NPOLICY, SCLIENAME_ASEG FROM Nuevas_Contr_Crear
+    """)
+    crear_tabla(conn_duck, "Contratos_Ambiguos", """
+        SELECT NPOLICY, COUNT(DISTINCT SCLIENAME_ASEG) AS nombres
+        FROM Nuevas_Contr_Consolidado
+        GROUP BY NPOLICY HAVING COUNT(DISTINCT SCLIENAME_ASEG) > 1
+    """)
+    crear_tabla(conn_duck, "Errores_Sismo_Actualizado", """
+        SELECT DISTINCT c.SCLIENAME_ASEG, e.NPRODUCT, e.NPOLICY, e.ITEM, e.Diferencia
+        FROM Errores_Sismo e LEFT JOIN Nuevas_Contr_Consolidado c USING (NPOLICY)
+    """)
+
+
+# ======================================================================
+# MACRO 3 · FINALIZAR PROCESO
+# ======================================================================
+
+
+def aplicar_distribuciones(conn_duck):
+    """01E y 01F. Reemplazar filas por las distribuciones revisadas."""
+    print("01E y 01F. Reemplazar filas por las distribuciones revisadas.")
+    if not conn_duck.execute("SELECT 1 FROM main.Correcciones_Distribucion LIMIT 1").fetchone():
+        print("Sin correcciones de distribución para aplicar.")
+        return
+    revisar_columnas(conn_duck)
+    sql = """
+        SELECT *
+        FROM main.Correcciones_Distribucion
+        WHERE FECHA_CIERRE IS DISTINCT FROM (
+                SELECT MIN(FECHA_CIERRE)
+                FROM Perfil_Mes
+            )
+            OR NBRANCH IS NULL
+            OR NPRODUCT IS NULL
+            OR NPOLICY IS NULL
+            OR ITEM IS NULL
+            OR DSTARTDATE IS NULL
+            OR NCOVER IS NULL
+    """
+    detener_si_hay(conn_duck, "Correcciones_invalidas", sql)
+
+    with transaccion(conn_duck):
+        conn_duck.execute("""
+            DELETE FROM Perfil_Mes
+            WHERE EXISTS(
+                    SELECT 1
+                    FROM main.Correcciones_Distribucion AS s
+                    WHERE Perfil_Mes.FECHA_CIERRE = s.FECHA_CIERRE
+                        AND Perfil_Mes.NBRANCH = s.NBRANCH
+                        AND Perfil_Mes.NPRODUCT = s.NPRODUCT
+                        AND Perfil_Mes.NPOLICY = s.NPOLICY
+                        AND Perfil_Mes.ITEM = s.ITEM
+                        AND Perfil_Mes.DSTARTDATE = s.DSTARTDATE
+                        AND Perfil_Mes.NCOVER = s.NCOVER
+                )
+        """)
+
+        conn_duck.execute("""
+            INSERT INTO Perfil_Mes BY NAME SELECT * FROM main.Correcciones_Distribucion
+        """)
+
+
+def corregir_incendio(conn_duck):
+    """02 y 03, Z01 a Z03. Ajustar coberturas 25 y 26 conservando proporciones."""
+    print("02 y 03, Z01 a Z03. Ajustar coberturas 25 y 26 conservando proporciones.")
+    sql = """
+        SELECT NBRANCH, NPRODUCT, NPOLICY, ITEM, DSTARTDATE,
+            MAX(NCAPITAL) AS MáxDeNCAPITAL,
+            MAX(CASE WHEN NCOVER IN (25, 26) THEN 0 ELSE NCAPITAL END) AS CAPITAL
+        FROM Perfil_Mes
+        WHERE NPRODUCT IN (19, 22, 24)
+        GROUP BY NBRANCH,
+            NPRODUCT, NPOLICY, ITEM,
+                DSTARTDATE
+    """
+    crear_tabla(conn_duck, "Maximos_Incendio", sql)
+
+    sql = """
+        SELECT *,
+            REDONDEAR(MáxDeNCAPITAL - CAPITAL, 4) AS DIFERENCIA
+        FROM Maximos_Incendio
+        WHERE REDONDEAR(MáxDeNCAPITAL - CAPITAL, 4) <> 0
+    """
+    crear_tabla(conn_duck, "Polizas_Corregir_Capital_Sismo", sql)
+
+    sql = """
+        SELECT p.*,
+            m.CAPITAL AS objetivo
+        FROM Perfil_Mes AS p
+        JOIN Polizas_Corregir_Capital_Sismo AS m
+            USING (NBRANCH, NPRODUCT, NPOLICY, ITEM, DSTARTDATE)
+        WHERE p.NCOVER IN (25, 26)
+    """
+    crear_tabla(conn_duck, "Incendio_Origen", sql)
+
+    sql = """
+        SELECT *
+        FROM Incendio_Origen
+        WHERE NCAPITAL = 0 OR NCAPITAL IS NULL
+    """
+    detener_si_hay(conn_duck, "Incendio_Sin_Base", sql)
+
+    sql = """
+        SELECT NBRANCH, NPRODUCT, NPOLICY, ITEM, DSTARTDATE, NCOVER,
+            objetivo AS NCAPITAL,
+            CAPITAL_CUOTA_PARTE * objetivo / NULLIF(NCAPITAL, 0) AS CAPITAL_CUOTA_PARTE,
+            CAPITAL_EXCEDENTES * objetivo / NULLIF(NCAPITAL, 0) AS CAPITAL_EXCEDENTES,
+            CAPITAL_RETENIDO * objetivo / NULLIF(NCAPITAL, 0) AS CAPITAL_RETENIDO,
+            CAPITAL_FACULTATIVO * objetivo / NULLIF(NCAPITAL, 0) AS CAPITAL_FACULTATIVO
+        FROM Incendio_Origen
+    """
+    crear_tabla(conn_duck, "Incendio_Ajustado", sql)
+
+    verificar_clave(
+        conn_duck, "Incendio_Ajustado", "NBRANCH NPRODUCT NPOLICY ITEM DSTARTDATE NCOVER"
+    )
+    conn_duck.execute("""
+        UPDATE Perfil_Mes AS p
+        SET NCAPITAL = s.NCAPITAL,
+            CAPITAL_CUOTA_PARTE = s.CAPITAL_CUOTA_PARTE,
+            CAPITAL_EXCEDENTES = s.CAPITAL_EXCEDENTES,
+            CAPITAL_RETENIDO = s.CAPITAL_RETENIDO,
+            CAPITAL_FACULTATIVO = s.CAPITAL_FACULTATIVO
+        FROM "Incendio_Ajustado" AS s
+        WHERE p.NBRANCH = s.NBRANCH
+            AND p.NPRODUCT = s.NPRODUCT
+            AND p.NPOLICY = s.NPOLICY
+            AND p.ITEM = s.ITEM
+            AND p.DSTARTDATE = s.DSTARTDATE
+            AND p.NCOVER = s.NCOVER
+    """)
+
+
+def corregir_cobertura_42(conn_duck):
+    """04 a 07, Z04 a Z06. Restar la cobertura 43 al máximo y usar la 24 si falta proporción."""
+    print("04 a 07, Z04 a Z06. Restar la cobertura 43 al máximo y usar la 24 si falta proporción.")
+    sql = """
+        SELECT DISTINCT
+            NPOLICY
+        FROM Perfil_Mes
+        WHERE NCOVER IN (42, 43)
+    """
+    crear_tabla(conn_duck, "Polizas_42_43", sql)
+
+    sql = """
+        SELECT NBRANCH, NPRODUCT, NPOLICY, ITEM, DSTARTDATE,
+            MAX(NCAPITAL) AS maximo,
+            SUM(CASE WHEN NCOVER = 42 THEN NCAPITAL ELSE 0 END) AS suma_42,
+            SUM(CASE WHEN NCOVER = 43 THEN NCAPITAL ELSE 0 END) AS suma_43
+        FROM Perfil_Mes
+        JOIN Polizas_42_43
+            USING (NPOLICY)
+        GROUP BY NBRANCH,
+            NPRODUCT, NPOLICY, ITEM,
+                DSTARTDATE
+    """
+    crear_tabla(conn_duck, "Resumen_Coberturas", sql)
+
+    sql = """
+        SELECT NBRANCH, NPRODUCT, NPOLICY, ITEM, DSTARTDATE,
+            42 AS NCOVER,
+            maximo - suma_43 AS CAPITAL
+        FROM Resumen_Coberturas
+    """
+    crear_tabla(conn_duck, "Objetivo_42", sql)
+
+    sql = """
+        SELECT DISTINCT
+            NBRANCH, NPRODUCT, NPOLICY, ITEM,
+                DSTARTDATE
+        FROM Perfil_Mes AS p
+        JOIN Objetivo_42 AS z
+            USING (NBRANCH, NPRODUCT, NPOLICY, ITEM, DSTARTDATE)
+        WHERE z.CAPITAL <> 0 AND p.NCOVER = 42 AND p.NCAPITAL = 0
+    """
+    crear_tabla(conn_duck, "Requiere_Colocacion", sql)
+
+    sql = """
+        SELECT DISTINCT
+            NBRANCH, NPRODUCT, NPOLICY, ITEM, DSTARTDATE,
+                p.CAPITAL_CUOTA_PARTE / NULLIF(p.NCAPITAL, 0) AS PRC_CAPITAL_CUOTA_PARTE,
+            p.CAPITAL_EXCEDENTES / NULLIF(p.NCAPITAL, 0) AS PRC_CAPITAL_EXCEDENTES,
+            p.CAPITAL_RETENIDO / NULLIF(p.NCAPITAL, 0) AS PRC_CAPITAL_RETENIDO,
+            p.CAPITAL_FACULTATIVO / NULLIF(p.NCAPITAL, 0) AS PRC_CAPITAL_FACULTATIVO
+        FROM Perfil_Mes AS p
+        JOIN Requiere_Colocacion
+            USING (NBRANCH, NPRODUCT, NPOLICY, ITEM, DSTARTDATE)
+        WHERE p.NCAPITAL <> 0 AND p.NCOVER = 24
+    """
+    crear_tabla(conn_duck, "Colocacion_42", sql)
+
+    verificar_clave(conn_duck, "Colocacion_42", "NBRANCH NPRODUCT NPOLICY ITEM DSTARTDATE")
+    sql = """
+        SELECT NBRANCH, NPRODUCT, NPOLICY, ITEM, DSTARTDATE, NCOVER,
+            z.CAPITAL AS NCAPITAL,
+            CASE
+                WHEN p.NCAPITAL = 0
+                THEN z.CAPITAL * r.PRC_CAPITAL_CUOTA_PARTE
+                ELSE z.CAPITAL * p.CAPITAL_CUOTA_PARTE / NULLIF(p.NCAPITAL, 0)
+            END AS CAPITAL_CUOTA_PARTE,
+            CASE
+                WHEN p.NCAPITAL = 0
+                THEN z.CAPITAL * r.PRC_CAPITAL_EXCEDENTES
+                ELSE z.CAPITAL * p.CAPITAL_EXCEDENTES / NULLIF(p.NCAPITAL, 0)
+            END AS CAPITAL_EXCEDENTES,
+            CASE
+                WHEN p.NCAPITAL = 0
+                THEN z.CAPITAL * r.PRC_CAPITAL_RETENIDO
+                ELSE z.CAPITAL * p.CAPITAL_RETENIDO / NULLIF(p.NCAPITAL, 0)
+            END AS CAPITAL_RETENIDO,
+            CASE
+                WHEN p.NCAPITAL = 0
+                THEN z.CAPITAL * r.PRC_CAPITAL_FACULTATIVO
+                ELSE z.CAPITAL * p.CAPITAL_FACULTATIVO / NULLIF(p.NCAPITAL, 0)
+            END AS CAPITAL_FACULTATIVO
+        FROM Perfil_Mes AS p
+        JOIN Objetivo_42 AS z
+            USING (NBRANCH, NPRODUCT, NPOLICY, ITEM, DSTARTDATE, NCOVER)
+        LEFT JOIN Colocacion_42 AS r
+            USING (NBRANCH, NPRODUCT, NPOLICY, ITEM, DSTARTDATE)
+    """
+    crear_tabla(conn_duck, "Capital_42", sql)
+
+    sql = """
+        SELECT *
+        FROM Capital_42
+        WHERE NCAPITAL IS NULL
+            OR CAPITAL_CUOTA_PARTE IS NULL
+            OR CAPITAL_EXCEDENTES IS NULL
+            OR CAPITAL_RETENIDO IS NULL
+            OR CAPITAL_FACULTATIVO IS NULL
+    """
+    detener_si_hay(conn_duck, "Falta_Colocacion_42", sql)
+
+    verificar_clave(conn_duck, "Capital_42", "NBRANCH NPRODUCT NPOLICY ITEM DSTARTDATE NCOVER")
+    conn_duck.execute("""
+        UPDATE Perfil_Mes AS p
+        SET NCAPITAL = s.NCAPITAL,
+            CAPITAL_CUOTA_PARTE = s.CAPITAL_CUOTA_PARTE,
+            CAPITAL_EXCEDENTES = s.CAPITAL_EXCEDENTES,
+            CAPITAL_RETENIDO = s.CAPITAL_RETENIDO,
+            CAPITAL_FACULTATIVO = s.CAPITAL_FACULTATIVO
+        FROM "Capital_42" AS s
+        WHERE p.NBRANCH = s.NBRANCH
+            AND p.NPRODUCT = s.NPRODUCT
+            AND p.NPOLICY = s.NPOLICY
+            AND p.ITEM = s.ITEM
+            AND p.DSTARTDATE = s.DSTARTDATE
+            AND p.NCOVER = s.NCOVER
+    """)
+
+
+def cuadrar_capital(conn_duck):
+    """08, Z07 y Z10. Igualar el capital a la suma de los cuatro contratos."""
+    # Z07 deja a cero los cinco capitales para 54, 221, 103 y 53.
+    # Su diferencia siempre vale cero, por eso se excluyen solo en esta corrección.
+    print("08, Z07 y Z10. Igualar el capital a la suma de los cuatro contratos.")
+    sql = """
+        SELECT p.FECHA_CIERRE,
+            p.NBRANCH,
+            p.NPRODUCT,
+            p.NPOLICY,
+            p.ITEM,
+            p.NCOVER,
+            p.DSTARTDATE,
+            p.NCAPITAL,
+            p.CAPITAL_CUOTA_PARTE,
+            p.CAPITAL_EXCEDENTES,
+            p.CAPITAL_RETENIDO,
+            p.CAPITAL_FACULTATIVO
+        FROM Perfil_Mes AS p
+        WHERE (
+                p.NCOVER NOT IN (54, 221, 103, 53) OR p.NCOVER IS NULL
+            )
+            AND NOT EXISTS(
+                SELECT 1
+                FROM main.Convenios_Masivos AS c
+                WHERE c.Convenio = p.MASIVO
+            )
+            AND NOT EXISTS(
+                SELECT 1
+                FROM main."Polizas Retenidas por Consorcio" AS r
+                WHERE r.Polizas = p.NPOLICY
+            )
+    """
+    crear_tabla(conn_duck, "Grupo_Riesgo", sql)
+
+    sql = """
+        SELECT *,
+            (
+                CAPITAL_CUOTA_PARTE + CAPITAL_EXCEDENTES + CAPITAL_RETENIDO + CAPITAL_FACULTATIVO
+            ) - NCAPITAL AS Diferencias
+        FROM Grupo_Riesgo
+        WHERE (
+                CAPITAL_CUOTA_PARTE + CAPITAL_EXCEDENTES + CAPITAL_RETENIDO + CAPITAL_FACULTATIVO
+            ) - NCAPITAL <> 0
+    """
+    crear_tabla(conn_duck, "Diferencias_Capital", sql)
+
+    verificar_clave(
+        conn_duck, "Diferencias_Capital", "NBRANCH NPRODUCT NPOLICY ITEM DSTARTDATE NCOVER"
+    )
+    conn_duck.execute("""
+        UPDATE Perfil_Mes AS p
+        SET NCAPITAL = s.CAPITAL_CUOTA_PARTE + s.CAPITAL_EXCEDENTES
+                     + s.CAPITAL_RETENIDO + s.CAPITAL_FACULTATIVO
+        FROM Diferencias_Capital AS s
+        WHERE p.NBRANCH = s.NBRANCH
+            AND p.NPRODUCT = s.NPRODUCT
+            AND p.NPOLICY = s.NPOLICY
+            AND p.ITEM = s.ITEM
+            AND p.DSTARTDATE = s.DSTARTDATE
+            AND p.NCOVER = s.NCOVER
+    """)
+
+
+def completar_clases(conn_duck):
+    """09. Completar clase de riesgo cuando falta el código de ocupación."""
+    print("09. Completar clase de riesgo cuando falta el código de ocupación.")
+    sql = """
+        SELECT POLIZA AS NPOLICY,
+            NCERTIF AS ITEM,
+            CLASE_RIESGO,
+            NDETAILART
+        FROM main.Clases
+    """
+    crear_tabla(conn_duck, "Ajuste_09", sql)
+
+    verificar_clave(conn_duck, "Ajuste_09", "NPOLICY ITEM")
+    conn_duck.execute("""
+        UPDATE Perfil_Mes AS p
+        SET CLASE_RIESGO = s.CLASE_RIESGO,
+            NDETAILART = s.NDETAILART
+        FROM "Ajuste_09" AS s
+        WHERE p.NPOLICY = s.NPOLICY AND p.ITEM = s.ITEM AND (
+                p.NDETAILART IS NULL
+            )
+    """)
+
+
+def itemizar(conn_duck):
+    """10 a 14 y Z13. Repartir primas y capitales según el peso de cada ítem."""
+    print("10 a 14 y Z13. Repartir primas y capitales según el peso de cada ítem.")
+    verificar_clave(conn_duck, "main.Datos_Sin_Itemizar", "POLIZA ITEM")
+    sql = """
+        SELECT POLIZA, SUM(NCAPITAL) AS SumaDeNCAPITAL,
+               COUNT(*) AS filas, COUNT(ITEM) AS items, COUNT(NCAPITAL) AS capitales
+        FROM main.Datos_Sin_Itemizar
+        GROUP BY POLIZA
+    """
+    crear_tabla(conn_duck, "Total_Items", sql)
+    detener_si_hay(
+        conn_duck,
+        "Error_Pesos",
+        """
+        SELECT * FROM Total_Items
+        WHERE POLIZA IS NULL OR SumaDeNCAPITAL IS NULL OR SumaDeNCAPITAL = 0
+           OR items <> filas OR capitales <> filas
+    """,
+    )
+
+    # Como en 14_Anexa_con_item, la reserva se copia completa y los campos
+    # omitidos se dejan en NULL. Confirmar los valores por defecto en el MDB.
+    sql = """
+        SELECT p.FECHA_CIERRE, p.NBRANCH_LED, p.NBRANCH, p.NPRODUCT, p.NPOLICY,
+               p.NCOVER, p.DSTARTDATE, p.DEXPIRDAT, p.NRESERV, p.CLASE_RIESGO,
+               p.ZONA, p.MASIVO, p.NPROVINCE, p.NDETAILART,
+               p.DESC_TIPO_VIVIENDA, p.DESC_TIPO_CONSTRUCCION,
+            d.ITEM,
+            p.NPREMTOTAL * d.NCAPITAL / z.SumaDeNCAPITAL AS NPREMTOTAL,
+            p.NPREM_RET * d.NCAPITAL / z.SumaDeNCAPITAL AS NPREM_RET,
+            p.NCAPITAL * d.NCAPITAL / z.SumaDeNCAPITAL AS NCAPITAL,
+            p.CAPITAL_RETENIDO * d.NCAPITAL / z.SumaDeNCAPITAL AS CAPITAL_RETENIDO,
+            p.CAPITAL_CUOTA_PARTE * d.NCAPITAL / z.SumaDeNCAPITAL AS CAPITAL_CUOTA_PARTE,
+            p.CAPITAL_EXCEDENTES * d.NCAPITAL / z.SumaDeNCAPITAL AS CAPITAL_EXCEDENTES,
+            p.CAPITAL_FACULTATIVO * d.NCAPITAL / z.SumaDeNCAPITAL AS CAPITAL_FACULTATIVO,
+            CAST(NULL AS BIGINT) AS NMUNICIPALITY,
+            CAST(NULL AS TEXT) AS SMUNICIPALITY,
+            CAST(NULL AS TEXT) AS DIRECCION,
+            CAST(NULL AS BIGINT) AS RAMO_REA,
+            CAST(NULL AS BIGINT) AS AÑO_CONTRATO,
+            CAST(NULL AS INT) AS ITEMIZADO,
+            CAST(NULL AS INT) AS SISMO,
+            CAST(NULL AS TEXT) AS ASIGNACION_INFORME
+        FROM Perfil_Mes AS p
+        JOIN main.Datos_Sin_Itemizar AS d
+            ON d.POLIZA = p.NPOLICY
+        JOIN Total_Items AS z
+            ON z.POLIZA = p.NPOLICY
+    """
+    crear_tabla(conn_duck, "Sin_Itemizar_Final", sql)
+
+    # 13 borra también marcas previas. Una póliza sin reemplazo perdería filas.
+    detener_si_hay(conn_duck, "Itemizado_Sin_Reemplazo", """
+        SELECT p.* FROM Perfil_Mes p
+        WHERE p.ITEMIZADO = 1 AND NOT EXISTS (
+            SELECT 1 FROM Total_Items t WHERE t.POLIZA = p.NPOLICY
+        )
+    """)
+    # Cada fila original genera tantos registros como ítems de destino.
+    # La reserva se copia completa en Access, por eso queda fuera de las sumas.
+    detener_si_hay(conn_duck, "Descuadres_Items", """
+        WITH origen AS (
+            SELECT p.NPOLICY, t.items, COUNT(*) * t.items AS esperadas,
+                   SUM(p.NPREMTOTAL) AS NPREMTOTAL, COUNT(p.NPREMTOTAL) AS n_NPREMTOTAL,
+                   SUM(p.NPREM_RET) AS NPREM_RET, COUNT(p.NPREM_RET) AS n_NPREM_RET,
+                   SUM(p.NCAPITAL) AS NCAPITAL, COUNT(p.NCAPITAL) AS n_NCAPITAL,
+                   SUM(p.CAPITAL_CUOTA_PARTE) AS CAPITAL_CUOTA_PARTE, COUNT(p.CAPITAL_CUOTA_PARTE) AS n_CAPITAL_CUOTA_PARTE,
+                   SUM(p.CAPITAL_EXCEDENTES) AS CAPITAL_EXCEDENTES, COUNT(p.CAPITAL_EXCEDENTES) AS n_CAPITAL_EXCEDENTES,
+                   SUM(p.CAPITAL_RETENIDO) AS CAPITAL_RETENIDO, COUNT(p.CAPITAL_RETENIDO) AS n_CAPITAL_RETENIDO,
+                   SUM(p.CAPITAL_FACULTATIVO) AS CAPITAL_FACULTATIVO, COUNT(p.CAPITAL_FACULTATIVO) AS n_CAPITAL_FACULTATIVO
+            FROM Perfil_Mes p JOIN Total_Items t ON p.NPOLICY = t.POLIZA
+            GROUP BY p.NPOLICY, t.items
+        ), destino AS (
+            SELECT d.NPOLICY, COUNT(*) AS generadas,
+                   SUM(d.NPREMTOTAL) AS NPREMTOTAL, COUNT(d.NPREMTOTAL) AS n_NPREMTOTAL,
+                   SUM(d.NPREM_RET) AS NPREM_RET, COUNT(d.NPREM_RET) AS n_NPREM_RET,
+                   SUM(d.NCAPITAL) AS NCAPITAL, COUNT(d.NCAPITAL) AS n_NCAPITAL,
+                   SUM(d.CAPITAL_CUOTA_PARTE) AS CAPITAL_CUOTA_PARTE, COUNT(d.CAPITAL_CUOTA_PARTE) AS n_CAPITAL_CUOTA_PARTE,
+                   SUM(d.CAPITAL_EXCEDENTES) AS CAPITAL_EXCEDENTES, COUNT(d.CAPITAL_EXCEDENTES) AS n_CAPITAL_EXCEDENTES,
+                   SUM(d.CAPITAL_RETENIDO) AS CAPITAL_RETENIDO, COUNT(d.CAPITAL_RETENIDO) AS n_CAPITAL_RETENIDO,
+                   SUM(d.CAPITAL_FACULTATIVO) AS CAPITAL_FACULTATIVO, COUNT(d.CAPITAL_FACULTATIVO) AS n_CAPITAL_FACULTATIVO
+            FROM Sin_Itemizar_Final d GROUP BY d.NPOLICY
+        )
+        SELECT o.*, d.* FROM origen o FULL JOIN destino d USING (NPOLICY)
+        WHERE o.NPOLICY IS NULL OR d.NPOLICY IS NULL OR o.esperadas <> d.generadas
+           OR ABS(o.NPREMTOTAL - d.NPREMTOTAL) > 0.00005 OR o.n_NPREMTOTAL * o.items <> d.n_NPREMTOTAL
+           OR ABS(o.NPREM_RET - d.NPREM_RET) > 0.00005 OR o.n_NPREM_RET * o.items <> d.n_NPREM_RET
+           OR ABS(o.NCAPITAL - d.NCAPITAL) > 0.00005 OR o.n_NCAPITAL * o.items <> d.n_NCAPITAL
+           OR ABS(o.CAPITAL_CUOTA_PARTE - d.CAPITAL_CUOTA_PARTE) > 0.00005 OR o.n_CAPITAL_CUOTA_PARTE * o.items <> d.n_CAPITAL_CUOTA_PARTE
+           OR ABS(o.CAPITAL_EXCEDENTES - d.CAPITAL_EXCEDENTES) > 0.00005 OR o.n_CAPITAL_EXCEDENTES * o.items <> d.n_CAPITAL_EXCEDENTES
+           OR ABS(o.CAPITAL_RETENIDO - d.CAPITAL_RETENIDO) > 0.00005 OR o.n_CAPITAL_RETENIDO * o.items <> d.n_CAPITAL_RETENIDO
+           OR ABS(o.CAPITAL_FACULTATIVO - d.CAPITAL_FACULTATIVO) > 0.00005 OR o.n_CAPITAL_FACULTATIVO * o.items <> d.n_CAPITAL_FACULTATIVO
+    """)
+    with transaccion(conn_duck):
+        conn_duck.execute("""
+            DELETE FROM Perfil_Mes
+            WHERE ITEMIZADO = 1 OR NPOLICY IN (
+                    SELECT POLIZA
+                    FROM Total_Items
+                )
+        """)
+
+        conn_duck.execute("""
+            INSERT INTO Perfil_Mes BY NAME SELECT * FROM Sin_Itemizar_Final
+        """)
+
+
+def completar_datos(conn_duck):
+    """15 a 21 y ZZZ. Aplicar sismo, ubicación, vigencia, asignación y Hogar en orden."""
+    print("15 a 21 y ZZZ. Aplicar sismo, ubicación, vigencia, asignación y Hogar en orden.")
+    sql = """
+        SELECT DISTINCT NPOLICY,
+            ITEM
+        FROM Perfil_Mes
+        JOIN main.COV_SISMO
+            USING (NCOVER)
+    """
+    crear_tabla(conn_duck, "Polizas_Sismo", sql)
+
+    conn_duck.execute("""
+        UPDATE Perfil_Mes
+        SET SISMO = 1
+        WHERE NCOVER IN (
+                SELECT NCOVER
+                FROM main.COV_SISMO
+            )
+    """)
+
+    # 16B a 18. Las correcciones posteriores tienen prioridad.
+    verificar_clave(conn_duck, "main.Tabla_Comunas", "NMUNICIPALITY")
+    sql = """
+        SELECT d.POLIZA AS NPOLICY,
+            d.ITEM,
+            d.NMUNICIPALITY,
+            d.DIRECCION,
+            t.ZONA,
+            t.SMUNICIPALITY,
+            t.N_REGION AS NPROVINCE
+        FROM main.Correccion_Direcciones AS d
+        LEFT JOIN main.Tabla_Comunas AS t
+            USING (NMUNICIPALITY)
+    """
+    crear_tabla(conn_duck, "Ajuste_16B", sql)
+
+    verificar_clave(conn_duck, "Ajuste_16B", "NPOLICY ITEM")
+    conn_duck.execute("""
+        UPDATE Perfil_Mes AS p
+        SET NMUNICIPALITY = s.NMUNICIPALITY,
+            SMUNICIPALITY = s.SMUNICIPALITY,
+            NPROVINCE = s.NPROVINCE,
+            DIRECCION = s.DIRECCION,
+            ZONA = s.ZONA
+        FROM "Ajuste_16B" AS s
+        WHERE p.NPOLICY = s.NPOLICY AND p.ITEM = s.ITEM
+    """)
+
+    verificar_clave(conn_duck, "main.Arreglo_Comuna", "NPOLICY ITEM")
+    conn_duck.execute("""
+        UPDATE Perfil_Mes AS p
+        SET NMUNICIPALITY = s.NMUNICIPALITY,
+            SMUNICIPALITY = s.SMUNICIPALITY,
+            NPROVINCE = s.NPROVINCE
+        FROM main."Arreglo_Comuna" AS s
+        WHERE p.NPOLICY = s.NPOLICY AND p.ITEM = s.ITEM
+    """)
+
+    sql = """
+        SELECT NMUNICIPALITY,
+            N_REGION AS NPROVINCE
+        FROM main.Tabla_Comunas
+    """
+    crear_tabla(conn_duck, "Ajuste_18", sql)
+
+    verificar_clave(conn_duck, "Ajuste_18", "NMUNICIPALITY")
+    conn_duck.execute("""
+        UPDATE Perfil_Mes AS p
+        SET NPROVINCE = s.NPROVINCE
+        FROM "Ajuste_18" AS s
+        WHERE p.NMUNICIPALITY = s.NMUNICIPALITY
+    """)
+
+    sql = """
+        SELECT FECHA_CIERRE, NPOLICY, DEXPIRDAT,
+            MIN(DSTARTDATE) AS MinDeDSTARTDATE
+        FROM Perfil_Mes
+        GROUP BY 1,
+            2,
+            3
+    """
+    crear_tabla(conn_duck, "Inicio_Vigencia", sql)
+
+    sql = """
+        SELECT i.NPOLICY,
+            i.DEXPIRDAT,
+            v.CONTRATO AS AÑO_CONTRATO
+        FROM Inicio_Vigencia AS i
+        JOIN main.Tabla_Vigencia_Contratos AS v
+            ON i.MinDeDSTARTDATE BETWEEN v.INICIO AND v.FIN
+    """
+    crear_tabla(conn_duck, "Ajuste_19", sql)
+
+    verificar_clave(conn_duck, "Ajuste_19", "NPOLICY DEXPIRDAT")
+    conn_duck.execute("""
+        UPDATE Perfil_Mes AS p
+        SET AÑO_CONTRATO = s.AÑO_CONTRATO
+        FROM "Ajuste_19" AS s
+        WHERE p.NPOLICY = s.NPOLICY AND p.DEXPIRDAT = s.DEXPIRDAT
+    """)
+
+    conn_duck.execute("""
+        UPDATE Perfil_Mes
+        SET ASIGNACION_INFORME = NULL
+    """)
+
+    verificar_clave(conn_duck, 'main."200_Clasificacion_Polizas"', "NPOLICY")
+    conn_duck.execute("""
+        UPDATE Perfil_Mes AS p
+        SET ASIGNACION_INFORME = s.ASIGNACION_INFORME
+        FROM main."200_Clasificacion_Polizas" AS s
+        WHERE p.NPOLICY = s.NPOLICY
+    """)
+
+    # Hogar usa RAMO_REA, distinto del producto filtrado en la primera macro.
+    # Registrar el efecto de Hogar sin modificar los factores ni forzar NCAPITAL.
+    # El cambio neto es 0,2*(Ret-QS) en 130 y 0,6*(QS-Ret) en 131.
+    crear_tabla(conn_duck, "Revisar_Hogar", """
+        SELECT *, CASE WHEN RAMO_REA = 130
+                  THEN 0.2 * (CAPITAL_RETENIDO - CAPITAL_CUOTA_PARTE)
+                  ELSE 0.6 * (CAPITAL_CUOTA_PARTE - CAPITAL_RETENIDO)
+                  END AS CAMBIO_NETO
+        FROM Perfil_Mes
+        WHERE RAMO_REA IN (130, 131) AND DSTARTDATE < DATE '2016-07-01'
+          AND (CAPITAL_RETENIDO IS NULL OR CAPITAL_CUOTA_PARTE IS NULL
+               OR ABS(CAPITAL_RETENIDO - CAPITAL_CUOTA_PARTE) > 0.00005)
+    """)
+    conn_duck.execute("""
+        UPDATE Perfil_Mes
+        SET CAPITAL_CUOTA_PARTE = CAPITAL_CUOTA_PARTE * CASE WHEN RAMO_REA = 130 THEN 0.8 ELSE 1.6 END,
+            CAPITAL_RETENIDO = CAPITAL_RETENIDO * CASE WHEN RAMO_REA = 130 THEN 1.2 ELSE 0.4 END
+        WHERE RAMO_REA IN (130, 131) AND DSTARTDATE < CAST('2016-07-01' AS DATE)
+    """)
+
+    sql = """
+        SELECT *,
+            POLIZA AS NPOLICY
+        FROM main.Comuna_Region
+    """
+    crear_tabla(conn_duck, "Ajuste_CyR", sql)
+
+    verificar_clave(conn_duck, "Ajuste_CyR", "NPOLICY ITEM")
+    conn_duck.execute("""
+        UPDATE Perfil_Mes AS p
+        SET NMUNICIPALITY = s.NMUNICIPALITY,
+            SMUNICIPALITY = s.SMUNICIPALITY,
+            NPROVINCE = s.NPROVINCE,
+            DIRECCION = s.DIRECCION,
+            ZONA = s.ZONA
+        FROM "Ajuste_CyR" AS s
+        WHERE p.NPOLICY = s.NPOLICY AND p.ITEM = s.ITEM
+    """)
+
+
+def generar_base(conn_duck):
+    """X00 a X04. Generar una fila por contrato con capital distinto de cero."""
+    print("X00 a X04. Generar una fila por contrato con capital distinto de cero.")
+    verificar_clave(conn_duck, "main.Zonas", "REGION")
+    verificar_clave(conn_duck, "main.Clasificacion", "PRODUCTO COBERTURA")
+    verificar_clave(conn_duck, "main.Ocupacion", "AÑO_CONTRATO OCUPACION")
+    sql = """
+        SELECT p.*,
+            c.DESC_COB,
+            t.N_REGION,
+            o.CLASE_RIESGO AS RIESGO_OCUP,
+            o.DESC_OCUPACION
+        FROM Perfil_Mes AS p
+        JOIN main.COV_SISMO AS s
+            ON p.NCOVER = s.NCOVER
+        LEFT JOIN main.Zonas AS z
+            ON p.NPROVINCE = z.REGION
+        LEFT JOIN main.Clasificacion AS c
+            ON p.NPRODUCT = c.PRODUCTO AND p.NCOVER = c.COBERTURA
+        LEFT JOIN main.Tabla_Comunas AS t
+            ON p.NMUNICIPALITY = t.NMUNICIPALITY
+        LEFT JOIN main.Ocupacion AS o
+            ON p.AÑO_CONTRATO = o.AÑO_CONTRATO AND p.NDETAILART = o.OCUPACION
+    """
+    crear_tabla(conn_duck, "Distribucion", sql)
+
+    sql = """
+        SELECT FECHA_CIERRE AS FECHA,
+            4 AS ESTADO,
+            CAST(NULL AS TEXT) AS CLIENTE,
+            NBRANCH AS RAMO,
+            NPRODUCT AS PRODUCTO,
+            NPOLICY AS POLIZA,
+            DSTARTDATE AS INI_VIG,
+            DEXPIRDAT AS FIN_VIG,
+            CAST(NULL AS BIGINT) AS ULT_ENDOSO,
+            CAST(NULL AS BIGINT) AS COD_MODULO,
+            CAST(NULL AS TEXT) AS "MÓDULO",
+            NCOVER AS COBERTURA,
+            DESC_COB AS DES_COBERTURA,
+            CAST(NULL AS BIGINT) AS RAMO_REA,
+            NCAPITAL AS SUMA_ASEGURADA,
+            NPREMTOTAL AS PRIMA_TOTAL,
+            NPREMTOTAL * K_CONTRATO / NULLIF(NCAPITAL, 0) AS DIST_PRIMA,
+            K_CONTRATO / NULLIF(NCAPITAL, 0) AS "% DIST",
+            K_CONTRATO, CONTRATO, NUM_CONTR,
+                100 * K_CONTRATO / NULLIF(NCAPITAL, 0) AS PORC_PART,
+            ZONA AS CUMULO,
+            NPROVINCE AS COD_REG,
+            N_REGION AS REGION,
+            ITEM,
+            RIESGO_OCUP AS "CLASE RIESGO",
+            NMUNICIPALITY AS COD_COMUNA,
+            SMUNICIPALITY AS COMUNA,
+            NDETAILART AS "COD OCUP",
+            DESC_OCUPACION AS "OCUPACIÓN",
+            AÑO_CONTRATO
+        FROM (
+            SELECT *,
+                CAPITAL_RETENIDO AS K_CONTRATO,
+                'Retención' AS CONTRATO,
+                1 AS NUM_CONTR
+            FROM Distribucion
+            WHERE CAPITAL_RETENIDO <> 0
+            UNION ALL
+            SELECT *,
+                CAPITAL_CUOTA_PARTE AS K_CONTRATO,
+                'Cuota Parte' AS CONTRATO,
+                2 AS NUM_CONTR
+            FROM Distribucion
+            WHERE CAPITAL_CUOTA_PARTE <> 0
+            UNION ALL
+            SELECT *,
+                CAPITAL_EXCEDENTES AS K_CONTRATO,
+                'Excedente' AS CONTRATO,
+                5 AS NUM_CONTR
+            FROM Distribucion
+            WHERE CAPITAL_EXCEDENTES <> 0
+            UNION ALL
+            SELECT *,
+                CAPITAL_FACULTATIVO AS K_CONTRATO,
+                'Facultativo' AS CONTRATO,
+                9 AS NUM_CONTR
+            FROM Distribucion
+            WHERE CAPITAL_FACULTATIVO <> 0
+        ) AS u
+    """
+    crear_tabla(conn_duck, "BASE_Candidata", sql)
+
+
+def validar(conn_duck):
+    """Verificar capital, prima y datos obligatorios antes de reemplazar BASE."""
+    # La conciliación final cubre toda BASE, incluso las filas excluidas de Z07.
+    crear_tabla(
+        conn_duck,
+        "Descuadres",
+        """
+        WITH calculo AS (
+            SELECT *, NCAPITAL - (CAPITAL_CUOTA_PARTE + CAPITAL_EXCEDENTES
+                                  + CAPITAL_RETENIDO + CAPITAL_FACULTATIVO) AS DIF
+            FROM Distribucion
+        )
+        SELECT * FROM calculo
+        WHERE DIF IS NULL OR ABS(DIF) > 0.00005
+           OR (NCAPITAL = 0 AND (CAPITAL_CUOTA_PARTE <> 0 OR CAPITAL_EXCEDENTES <> 0
+                              OR CAPITAL_RETENIDO <> 0 OR CAPITAL_FACULTATIVO <> 0))
+    """,
+    )
+    crear_tabla(
+        conn_duck,
+        "Faltan_Datos",
+        """SELECT * FROM Distribucion WHERE
+        NPOLICY IS NULL OR ITEM IS NULL OR AÑO_CONTRATO IS NULL OR N_REGION IS NULL
+        OR DESC_COB IS NULL OR DESC_OCUPACION IS NULL OR NPREMTOTAL IS NULL""",
+    )
+    crear_tabla(
+        conn_duck,
+        "Conciliacion",
+        """
+        WITH origen AS (
+          SELECT NPOLICY AS POLIZA, ITEM, NCOVER AS COBERTURA,
+          sum(NCAPITAL) AS CAPITAL, sum(NPREMTOTAL) AS PRIMA
+          FROM Distribucion GROUP BY 1,2,3
+        ), salida AS (
+          SELECT POLIZA,ITEM,COBERTURA,sum(K_CONTRATO) AS CAPITAL_BASE,
+          sum(DIST_PRIMA) AS PRIMA_BASE FROM BASE_Candidata GROUP BY 1,2,3
+        ) SELECT * FROM origen FULL JOIN salida USING(POLIZA,ITEM,COBERTURA)
+        WHERE abs(coalesce(CAPITAL,0)-coalesce(CAPITAL_BASE,0))>0.00005
+           OR abs(coalesce(PRIMA,0)-coalesce(PRIMA_BASE,0))>0.00005""",
+    )
+    controles = ["Descuadres", "Faltan_Datos", "Conciliacion", "Errores_FH_Post"]
+    avisos = ["Errores_FH", "Errores_Sismo", "Polizas_Corregir_Capital_Sismo", "Cambios_FH",
+              "Revisar_Hogar", "Contratos_Ambiguos"]
+    crear_tabla(
+        conn_duck,
+        "Validaciones",
+        " UNION ALL ".join(
+            "SELECT '{}' AS control_nombre, '{}' AS nivel, count(*) AS filas FROM {}".format(
+                t, "BLOQUEO" if t in controles else "INFO", t
+            )
+            for t in controles + avisos
+        ),
+    )
+    if not conn_duck.execute("SELECT count(*) FROM BASE_Candidata").fetchone()[0]:
+        conn_duck.execute("INSERT INTO Validaciones VALUES ('Base_vacia','BLOQUEO',1)")
+    print(conn_duck.execute("SELECT * FROM Validaciones").fetchdf().to_string(index=False))
+    return not conn_duck.execute(
+        "SELECT 1 FROM Validaciones WHERE nivel='BLOQUEO' AND filas>0"
+    ).fetchone()
+
+
+def comparar(conn_duck, decimales=4):
+    """Comparar contra main.BASE_Access por fila completa y multiplicidad."""
+    campos = []
+    for nombre, tipo_sql, *_ in conn_duck.execute("DESCRIBE BASE_Candidata").fetchall():
+        col = '"' + nombre + '"'
+        if tipo_sql in ("FLOAT", "DOUBLE"):
+            col = "round({0},{1}) AS {0}".format(col, int(decimales))
+        campos.append(col)
+    lista = ",".join(campos)
+    return crear_tabla(
+        conn_duck,
+        "Diferencias_Access",
+        """
+        SELECT {0},sum(py) AS filas_python,sum(acc) AS filas_access
+        FROM (SELECT {0},1 AS py,0 AS acc FROM BASE_Candidata
+              UNION ALL SELECT {0},0,1 FROM main.BASE_Access
+              WHERE FECHA=(SELECT MIN(FECHA_CIERRE) FROM Perfil_Mes)) u
+        GROUP BY {1} HAVING sum(py)<>sum(acc)""".format(
+            lista, ",".join(str(i + 1) for i in range(len(campos)))
+        ),
+    )
+
+
+# ======================================================================
+# ORQUESTADOR · Leer desde aquí para seguir el orden de Access
+# ======================================================================
+
+
+def ejecutar_perfil(conn_duck, fecha, origen="oracle", desde=1, hasta=3):
+    """Ejecutar una macro o varias consecutivas para un mismo cierre."""
+    if not 1 <= desde <= hasta <= 3:
+        raise ValueError("Usar un intervalo de macros entre 1 y 3.")
+    revisar_fuentes(conn_duck, origen, desde, hasta)
+    abrir_cierre(conn_duck, fecha)
+    ultima = conn_duck.execute("SELECT ultima_macro FROM Estado_Cierre").fetchone()[0]
+    if ultima < desde - 1:
+        raise ValueError(f"Para este cierre falta ejecutar la macro {ultima + 1}.")
+
+    if desde == 1:
+        print("\n1. Crear perfil")
+        with transaccion(conn_duck):
+            conn_duck.execute("UPDATE Estado_Cierre SET ultima_macro = 0")
+            cargar_censo(conn_duck, fecha, origen)
+            anexar_perfil_mes(conn_duck)
+            control_completitud(conn_duck)
+            crear_tabla(conn_duck, "Perfil_Inicial", "SELECT * FROM Perfil_Mes")
+            conn_duck.execute("UPDATE Estado_Cierre SET ultima_macro = 1")
+
+    if desde <= 2 <= hasta:
+        print("\n2. Corregir colocación")
+        conn_duck.execute("UPDATE Estado_Cierre SET ultima_macro = 1")
+        if desde == 2:
+            crear_tabla(conn_duck, "Perfil_Mes", "SELECT * FROM Perfil_Inicial")
+        corregir_retencion(conn_duck)
+        crear_tabla(conn_duck, "Perfil_Corregido", "SELECT * FROM Perfil_Mes")
+        conn_duck.execute("UPDATE Estado_Cierre SET ultima_macro = 2")
+
+    if hasta == 3:
+        print("\n3. Finalizar proceso")
+        conn_duck.execute("UPDATE Estado_Cierre SET ultima_macro = 2")
+        if desde == 3:
+            crear_tabla(conn_duck, "Perfil_Mes", "SELECT * FROM Perfil_Corregido")
+        aplicar_distribuciones(conn_duck)
+        corregir_incendio(conn_duck)
+        corregir_cobertura_42(conn_duck)
+        cuadrar_capital(conn_duck)
+        completar_clases(conn_duck)
+        itemizar(conn_duck)
+        completar_datos(conn_duck)
+        generar_base(conn_duck)
+        if not validar(conn_duck):
+            raise ValueError("Revisar Validaciones. BASE no fue reemplazada.")
+        with transaccion(conn_duck):
+            crear_tabla(conn_duck, "BASE", "SELECT * FROM BASE_Candidata")
+            conn_duck.execute("UPDATE Estado_Cierre SET ultima_macro = 3")
+
+
+def main():
+    inicio = time.perf_counter()
+    if not Path(DUCKDB_FILE).is_file():
+        raise FileNotFoundError("Revisar la ubicación de perfiles.duckdb")
+    conn_duck = duckdb.connect(DUCKDB_FILE)
+    try:
+        ejecutar_perfil(conn_duck, FECHA_CIERRE, ORIGEN, DESDE, HASTA)
+        print(f"Proceso terminado en {time.perf_counter() - inicio:.1f} segundos.")
+    finally:
+        conn_duck.close()
+
+
+if __name__ == "__main__":
+    main()
